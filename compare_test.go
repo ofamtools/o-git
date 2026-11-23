@@ -11,8 +11,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"ofam.dev/ochazuke"
 )
 
 func compareDefaults() CompareConfig {
@@ -411,106 +409,16 @@ func TestCompareCollapseAndMemo(t *testing.T) {
 	}
 }
 
-func TestCompareSettingsAndCLI(t *testing.T) {
+func TestCompareDefaultsAndOverrides(t *testing.T) {
 	isolateCompare(t)
 	d := newRepo(t, "r")
-	addBareRemote(t, d, "origin")
-	addBareRemote(t, d, "upstream")
-	for _, noun := range []string{"endpoint", "comparison"} {
-		rows := decode[[]row[map[string]any]](t, run(t, "", noun, "list", d))
-		if len(rows) == 0 {
-			t.Fatal("no rows")
-		}
-		ids := map[string]bool{}
-		for _, r := range rows {
-			if ids[r.ID] {
-				t.Errorf("duplicate %s row id %s", noun, r.ID)
-			}
-			ids[r.ID] = true
-			if r.Noun != noun || len(r.Cells) != len(columns[noun]) {
-				t.Fatalf("%+v", r)
-			}
-		}
-		for _, format := range []string{"table", "markdown", "toon"} {
-			text := run(t, "", noun, "list", d, "--format", format)
-			if !strings.Contains(text, map[string]string{"endpoint": "head", "comparison": "dirty"}[noun]) {
-				t.Fatalf("%s: %s", format, text)
-			}
-		}
-	}
-	e := decode[Endpoint](t, run(t, "", "endpoint", "resolve", "HEAD~0", "--repo", d))
-	if !e.Available || e.SHA != sh(t, d, "rev-parse", "HEAD") {
-		t.Fatalf("%+v", e)
-	}
-	p := decode[Comparison](t, run(t, "", "comparison", "inspect", "--pair", "dirty", "--repo", d))
-	if !p.Available || p.To.Kind != "worktree" {
-		t.Fatalf("%+v", p)
-	}
-	if _, _, err := try("", "comparison", "inspect", "--pair", "dirty", "--from", "HEAD", "--repo", d); err == nil {
-		t.Fatal("accepted ambiguous selector")
-	}
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.r.Config().Dir = t.TempDir()
-	cfg := a.compareConfig()
+	cfg := defaultCompareConfig("")
 	if !reflect.DeepEqual(cfg.Endpoints, defaultEndpoints) || !reflect.DeepEqual(cfg.Pairs, defaultPairs) || cfg.StaleAfter != 24*time.Hour || !cfg.Collapse || cfg.DefaultPair != "dirty" {
 		t.Fatalf("%+v", cfg)
 	}
-	s := a.r.Settings()
-	if !s.Bool("comparison.commits.split") || s.Int("comparison.commits.limit") != 500 || s.Int("comparison.diff.context") != 3 || s.Int("comparison.diff.max-lines") != defaultDiffLines {
-		t.Fatal("combined commit and diff setting defaults")
-	}
-	if err := a.r.Settings().Set("comparison.stale-after", "-1s"); err == nil {
-		t.Fatal("negative stale age")
-	}
-	if err := a.r.Settings().Set("comparison.main", "absent"); err != nil {
-		t.Fatal(err)
-	}
-	if oneEndpoint(t, compareResolver(t, d, a.compareConfig()), "{main}").Available {
+	cfg.Main = "absent"
+	if oneEndpoint(t, compareResolver(t, d, cfg), "{main}").Available {
 		t.Fatal("override fell back")
-	}
-	for _, spec := range []string{"--help", "HEAD\nmain", "HEAD\n", "missing"} {
-		e := decode[Endpoint](t, run(t, "", "endpoint", "resolve", "--spec", spec, "--repo", d))
-		if e.Available || e.Reason == "" {
-			t.Fatalf("%+v", e)
-		}
-	}
-}
-
-func TestCompareCopyUsesRegisters(t *testing.T) {
-	isolateCompare(t)
-	d := newRepo(t, "r")
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.r.Config().Disable()
-	for _, tc := range []struct {
-		noun string
-		args ochazuke.Arguments
-		want string
-	}{
-		{"endpoint", ochazuke.Arguments{"repo": d, "spec": "HEAD"}, sh(t, d, "rev-parse", "HEAD")},
-		{"comparison", ochazuke.Arguments{"repo": d, "from": "HEAD", "to": "HEAD"}, sh(t, d, "rev-parse", "HEAD") + ".." + sh(t, d, "rev-parse", "HEAD")},
-	} {
-		// Shell settles pending work and delivers the register write on its loop.
-		var out strings.Builder
-		a.Stdout = &out
-		a.Stderr = &strings.Builder{}
-		args := []string{tc.noun, "yank", "--repo", d}
-		for _, key := range []string{"spec", "from", "to"} {
-			if v, ok := tc.args[key]; ok {
-				args = append(args, "--"+key, v.(string))
-			}
-		}
-		if err := a.Shell().Run(context.Background(), args); err != nil {
-			t.Fatal(err)
-		}
-		if got := a.r.Registers().Named["\""].Yank.Text; got != tc.want {
-			t.Fatalf("register %q want %q; %s", got, tc.want, out.String())
-		}
 	}
 }
 

@@ -6,8 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"ofam.dev/ochazuke"
 )
 
 // Commit retains full object ids in data while the row uses git's short id.
@@ -28,9 +26,9 @@ type Commit struct {
 }
 
 type CommitList struct {
-	Items  []ochazuke.ListItem `json:"items"`
-	Reason string              `json:"reason,omitempty"`
-	Detail string              `json:"detail,omitempty"`
+	Commits []Commit `json:"commits"`
+	Reason  string   `json:"reason,omitempty"`
+	Detail  string   `json:"detail,omitempty"`
 }
 
 // NUL separates fields; git commit messages cannot contain NULs. A fixed
@@ -59,33 +57,11 @@ func parseCommits(out []byte, dir string, now time.Time) ([]Commit, error) {
 	return commits, nil
 }
 
-func commitItem(c Commit, split bool) ochazuke.ListItem {
-	mark, section := ">", "Ahead"
-	if c.Side == "behind" {
-		mark, section = "<", "Behind"
-	}
-	if split {
-		mark = ""
-	} else {
-		section = ""
-	}
-	cells := []string{mark, c.ShortSHA, c.Decorations, c.Subject, c.Author, c.Age, strconv.Itoa(c.ParentCount)}
-	id, label := "commit/"+c.Repo+":"+c.SHA, c.ShortSHA+" "+c.Subject
-	if c.More > 0 {
-		id, label = "commit-more/"+c.Repo+":"+c.Side, fmt.Sprintf("%d more", c.More)
-		cells = []string{mark, "", "", label, "", "", ""}
-	}
-	if split {
-		cells = cells[1:]
-	}
-	return ochazuke.ListItem{ID: id, Noun: "commit", Label: label, Data: c, Cells: cells, Section: section}
-}
-
 // ReadCommits never adds an ordering flag. Split output is a stable partition
 // into Ahead/Behind; neither section changes git's order. Unsplit output
 // retains the complete interleaved order from git.
 func ReadCommits(ctx context.Context, dir string, pair Comparison, limit int, split bool, now time.Time) (CommitList, error) {
-	result := CommitList{Items: []ochazuke.ListItem{}}
+	result := CommitList{Commits: []Commit{}}
 	if limit < 0 {
 		return result, fmt.Errorf("commit limit must not be negative")
 	}
@@ -133,25 +109,51 @@ func ReadCommits(ctx context.Context, dir string, pair Comparison, limit int, sp
 			continue
 		}
 		seen[c.Side]++
-		result.Items = append(result.Items, commitItem(c, split))
+		result.Commits = append(result.Commits, c)
 	}
 	for _, side := range []string{"ahead", "behind"} {
 		if more[side] > 0 {
-			result.Items = append(result.Items, commitItem(Commit{Repo: dir, Side: side, More: more[side]}, split))
+			result.Commits = append(result.Commits, Commit{Repo: dir, Side: side, More: more[side]})
 		}
 	}
 	if split {
-		grouped := make([]ochazuke.ListItem, 0, len(result.Items))
-		for _, section := range []string{"Ahead", "Behind"} {
-			for _, item := range result.Items {
-				if item.Section == section {
-					grouped = append(grouped, item)
+		grouped := make([]Commit, 0, len(result.Commits))
+		for _, side := range []string{"ahead", "behind"} {
+			for _, c := range result.Commits {
+				if c.Side == side {
+					grouped = append(grouped, c)
 				}
 			}
 		}
-		result.Items = grouped
+		result.Commits = grouped
 	}
 	return result, nil
+}
+
+// ReadLog reads the commit history reachable from ref (default HEAD).
+func ReadLog(ctx context.Context, dir, ref string, limit int, now time.Time) ([]Commit, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if ref == "" {
+		ref = "HEAD"
+	}
+	if err := ValidRef(ref); err != nil {
+		return nil, err
+	}
+	args := []string{"log", "--no-color", "--no-show-signature", "--decorate=short", "-z", "-n", strconv.Itoa(limit), "--format=" + commitFormat, ref, "--"}
+	out, err := git(ctx, readTimeout, dir, args...)
+	if err != nil {
+		return nil, err
+	}
+	commits, err := parseCommits(out, dir, now)
+	if err != nil {
+		return nil, err
+	}
+	for i := range commits {
+		commits[i].Side = ""
+	}
+	return commits, nil
 }
 
 func ReadCommit(ctx context.Context, dir, sha string, now time.Time) (Commit, error) {

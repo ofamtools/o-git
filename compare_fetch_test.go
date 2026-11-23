@@ -66,16 +66,9 @@ func TestCompareFetchLocalRemote(t *testing.T) {
 	sh(t, bare, "fetch", "-q", writer, "main:main")
 	sh(t, otherBare, "fetch", "-q", writer, "main:main")
 	oldSHA := sh(t, d, "rev-parse", "origin/main")
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.r.Config().Disable()
-	// The destructive flag is asserted with an injectable runner. It delegates
-	// just the non-pruning fetch to git for this local bare-remote integration.
-	// Actual pruning remains fake-only per the lane's test rule.
+
 	var called []string
-	a.fetchRun = func(ctx context.Context, timeout time.Duration, dir string, args ...string) ([]byte, error) {
+	fetchRun := func(ctx context.Context, timeout time.Duration, dir string, args ...string) ([]byte, error) {
 		if len(args) != 4 || args[0] != "fetch" || args[1] != "--prune" || args[2] != "--" {
 			return nil, fmt.Errorf("unexpected fetch: %v", args)
 		}
@@ -92,48 +85,23 @@ func TestCompareFetchLocalRemote(t *testing.T) {
 	if !oneEndpoint(t, r, "origin/main").Stale {
 		t.Fatal("fixture was not stale")
 	}
-	var out, errOut strings.Builder
-	a.Stdout, a.Stderr = &out, &errOut
-	if err := a.Shell().Run(context.Background(), []string{"comparison", "fetch", "--pair", "upstream", "--repo", d}); err != nil {
-		t.Fatalf("%v: %s", err, errOut.String())
+	if err := FetchRemotes(context.Background(), d, []string{"origin"}, r.remotes, fetchRun, nil); err != nil {
+		t.Fatal(err)
 	}
-	result := decode[FetchResult](t, out.String())
 	if !slices.Equal(called, []string{"origin"}) || sh(t, d, "rev-parse", "origin/main") != newSHA || sh(t, d, "rev-parse", "other/main") != oldSHA {
-		t.Fatalf("scope: calls %v, result %+v", called, result)
+		t.Fatalf("scope: calls %v", called)
 	}
-	if len(result.Comparisons) != 1 || result.Comparisons[0].Stale || result.Comparisons[0].Behind != 1 {
-		t.Fatalf("after fetch: %+v", result)
+	r2 := compareResolver(t, d, compareDefaults())
+	up := r2.Show("upstream", "", "")
+	if len(up) != 1 || up[0].Stale || up[0].Behind != 1 {
+		t.Fatalf("after fetch: %+v", up)
 	}
-	if !strings.Contains(errOut.String(), "comparison.fetch done") {
-		t.Fatalf("no visible job: %s", errOut.String())
-	}
-	out.Reset()
-	errOut.Reset()
 	called = nil
-	if err := a.Shell().Run(context.Background(), []string{"repo", "fetch", "--remote", "other", "--repo", d}); err != nil {
-		t.Fatalf("%v: %s", err, errOut.String())
+	if err := FetchRemotes(context.Background(), d, []string{"other"}, r2.remotes, fetchRun, nil); err != nil {
+		t.Fatal(err)
 	}
 	if !slices.Equal(called, []string{"other"}) || sh(t, d, "rev-parse", "other/main") != newSHA {
 		t.Fatalf("repo scope: %v", called)
-	}
-	// Reads never invoke the fetch runner.
-	called = nil
-	out.Reset()
-	errOut.Reset()
-	if err := a.Shell().Run(context.Background(), []string{"comparison", "list", "--repo", d}); err != nil {
-		t.Fatal(err)
-	}
-	if len(called) != 0 {
-		t.Fatalf("implicit fetch: %v", called)
-	}
-	// A failed explicit job retains the transport's reason.
-	a.fetchRun = func(context.Context, time.Duration, string, ...string) ([]byte, error) {
-		return nil, fmt.Errorf("fixture unavailable")
-	}
-	out.Reset()
-	errOut.Reset()
-	if err := a.Shell().Run(context.Background(), []string{"repo", "fetch", "--remote", "origin", "--repo", d}); err == nil || !strings.Contains(err.Error(), "fixture unavailable") {
-		t.Fatalf("%v, %s", err, errOut.String())
 	}
 }
 

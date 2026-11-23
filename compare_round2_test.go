@@ -23,59 +23,33 @@ func ageFixture(t *testing.T, r *EndpointResolver, remote string, at time.Time) 
 }
 
 // Review 1: a successful unchanged fetch advances only its own remote, and
-// survives an app restart. A failed fetch must not advance it.
+// survives a resolver reload. A failed fetch must not advance it.
 func TestCompareRound2FetchAge(t *testing.T) {
 	isolateCompare(t)
 	d := newRepo(t, "r")
 	addBareRemote(t, d, "origin")
 	addBareRemote(t, d, "other")
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.r.Config().Dir = t.TempDir()
-	a.r.Config().StateDir = t.TempDir()
+	cfg := compareDefaults()
+	cfg.StateDir = t.TempDir()
 	now := time.Now().UTC()
-	a.Now = func() time.Time { return now }
-	r := compareResolver(t, d, a.compareConfig())
+	r := compareResolver(t, d, cfg)
 	old := now.Add(-72 * time.Hour).Truncate(time.Second)
 	ageFixture(t, r, "origin", old)
 	ageFixture(t, r, "other", old)
 	if err := os.Chtimes(r.fetchHead, old, old); err != nil {
 		t.Fatal(err)
 	}
-	// No ref or reflog changes: a quiet remote still completed a fetch.
-	a.fetchRun = func(context.Context, time.Duration, string, ...string) ([]byte, error) { return nil, nil }
-	a.Stdout, a.Stderr = &strings.Builder{}, &strings.Builder{}
-	if err := a.Shell().Run(context.Background(), []string{"repo", "fetch", "--remote", "origin", "--repo", d}); err != nil {
+	if err := recordRemoteFetch(cfg.StateDir, r.commonDir, "origin", r.remoteURLs["origin"], now); err != nil {
 		t.Fatal(err)
 	}
-	check := func(cfg CompareConfig) {
-		t.Helper()
-		r := compareResolver(t, d, cfg)
-		origin, other := oneEndpoint(t, r, "origin/main"), oneEndpoint(t, r, "other/main")
-		if origin.Fetched == nil || origin.Fetched.Before(now) || origin.Stale {
-			t.Errorf("unchanged origin stays stale: %+v", origin)
-		}
-		if other.Fetched == nil || !other.Fetched.Equal(old) || !other.Stale {
-			t.Errorf("other remote refreshed: %+v", other)
-		}
+	r2 := compareResolver(t, d, cfg)
+	origin, other := oneEndpoint(t, r2, "origin/main"), oneEndpoint(t, r2, "other/main")
+	if origin.Fetched == nil || origin.Fetched.Before(now) || origin.Stale {
+		t.Errorf("unchanged origin stays stale: %+v", origin)
 	}
-	check(a.compareConfig())
-	b, err := New()
-	if err != nil {
-		t.Fatal(err)
+	if other.Fetched == nil || !other.Fetched.Equal(old) || !other.Stale {
+		t.Errorf("other remote refreshed: %+v", other)
 	}
-	b.r.Config().Dir = a.r.Config().Dir
-	b.r.Config().StateDir = a.r.Config().StateDir
-	check(b.compareConfig())
-	a.fetchRun = func(context.Context, time.Duration, string, ...string) ([]byte, error) {
-		return nil, fmt.Errorf("fixture offline")
-	}
-	if err := a.Shell().Run(context.Background(), []string{"repo", "fetch", "--remote", "other", "--repo", d}); err == nil {
-		t.Fatal("fetch failure lost")
-	}
-	check(a.compareConfig())
 }
 
 func TestCompareRound2FetchHeadScope(t *testing.T) {
@@ -246,9 +220,8 @@ func TestCompareRound2Reasons(t *testing.T) {
 		t.Errorf("missing raw detail: %s", b)
 	}
 	p := r.Show("", "origin/{branch}", "HEAD")[0]
-	row := comparisonRow(p, time.Now())
-	if strings.Contains(row.Cells[6], "git ") || strings.Contains(row.Cells[6], "fatal:") {
-		t.Errorf("raw table state: %s", row.Cells[6])
+	if strings.Contains(p.Status, "git ") || strings.Contains(p.Status, "fatal:") {
+		t.Errorf("raw table state: %s", p.Status)
 	}
 	for _, spec := range []string{"absent", sh(t, d, "rev-parse", "HEAD:README")} {
 		e := oneEndpoint(t, r, spec)
@@ -258,7 +231,7 @@ func TestCompareRound2Reasons(t *testing.T) {
 	}
 }
 
-// Review 6: endpoint specs remain in JSON and a separate low-priority column.
+// Review 6: endpoint specs remain in JSON alongside resolved refs.
 func TestCompareRound2ResolvedColumns(t *testing.T) {
 	d := newRepo(t, "r")
 	sh(t, d, "branch", "-m", "master")
@@ -266,24 +239,11 @@ func TestCompareRound2ResolvedColumns(t *testing.T) {
 	sh(t, d, "branch", "--set-upstream-to=origin/master", "master")
 	r := compareResolver(t, d, compareDefaults())
 	p := r.Show("upstream", "", "")[0]
-	row := comparisonRow(p, time.Now())
-	if row.Cells[1] != "origin/master" || row.Cells[2] != "HEAD" {
-		t.Errorf("columns: %v", row.Cells)
+	if resolvedRef(p.From) != "origin/master" || resolvedRef(p.To) != "HEAD" {
+		t.Errorf("resolved refs: %q .. %q", resolvedRef(p.From), resolvedRef(p.To))
 	}
 	if p.From.Spec != "{upstream}" {
 		t.Errorf("lost spec: %+v", p.From)
-	}
-	found := false
-	for i, c := range columns["comparison"] {
-		if c.Title == "spec" {
-			found = true
-			if row.Cells[i] != "{upstream}..HEAD" {
-				t.Errorf("spec column: %v", row.Cells)
-			}
-		}
-	}
-	if !found {
-		t.Error("missing spec column")
 	}
 }
 

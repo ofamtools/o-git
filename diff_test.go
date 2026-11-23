@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"io"
@@ -11,8 +10,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"ofam.dev/ochazuke"
 )
 
 // Independent git invocations are the oracle for exact unified text, including
@@ -117,56 +114,7 @@ func TestDiffTrackedAndCommit(t *testing.T) {
 			t.Fatalf("literal rename path %+v", rename)
 		}
 	}
-	if got := run(t, "", "commit", "diff", "HEAD", "--repo", dir); got != want {
-		t.Fatalf("commit CLI patch\n%s", got)
-	}
-	structured := run(t, "", "commit", "diff", "HEAD", "--repo", dir, "--output", "json")
-	if got := decode[DiffResult](t, structured); !reflect.DeepEqual(got.Files, d.Files) {
-		t.Fatalf("CLI JSON %+v", got)
-	}
 	diffArtifact(t, "tracked.diff", want)
-	diffArtifact(t, "tracked.json", structured)
-}
-
-func TestDiffOutputParameter(t *testing.T) {
-	dir := newRepo(t, "output")
-	write(t, dir, "README", "changed\n")
-	empty := sh(t, dir, "hash-object", "-t", "tree", "/dev/null")
-	for _, tc := range []struct {
-		args []string
-		text string
-	}{
-		{[]string{"change", "diff", "README", "--repo", dir}, diffOracle(t, dir, false, "HEAD", "--")},
-		{[]string{"commit", "diff", "HEAD", "--repo", dir}, diffOracle(t, dir, false, empty, "HEAD", "--")},
-	} {
-		for _, flags := range [][]string{nil, {"--output", "plain"}, {"--json"}, {"--format", "json"}} {
-			args := append(append([]string{}, tc.args...), flags...)
-			if got := run(t, "", args...); got != tc.text {
-				t.Fatalf("%v changed plain output\n%s", args, got)
-			}
-		}
-		for _, flags := range [][]string{{"--output", "json"}, {"--output=json", "--json"}, {"--output", "json", "--format", "json"}} {
-			args := append(append([]string{}, tc.args...), flags...)
-			if got := decode[DiffResult](t, run(t, "", args...)); len(got.Files) != 1 || !got.Comparison.Available {
-				t.Fatalf("%v: %+v", args, got)
-			}
-		}
-		// Direct shell dispatch has the same defaults, without passing through
-		// Main or any argv adapter. API callers can request structured data
-		// through the declared output parameter as well.
-		a, err := New()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var stdout, stderr bytes.Buffer
-		a.Stdout, a.Stderr = &stdout, &stderr
-		if err := a.Shell().Run(t.Context(), tc.args); err != nil || stdout.String() != tc.text || stderr.Len() != 0 {
-			t.Fatalf("direct shell: %v\nstdout %s\nstderr %s", err, &stdout, &stderr)
-		}
-		if !a.diffOptions(ochazuke.Ctx{}).Plain || a.diffOptions(ochazuke.Ctx{Args: ochazuke.Arguments{"output": "json"}}).Plain {
-			t.Fatal("CLI and API must share the output parameter's plain default")
-		}
-	}
 }
 
 func TestDiffMutableShapes(t *testing.T) {
@@ -207,11 +155,6 @@ func TestDiffMutableShapes(t *testing.T) {
 			if d.Unified != want || d.Reversed != tc.reverse {
 				t.Fatalf("reverse %v want %v\nGOT %s\nWANT %s", d.Reversed, tc.reverse, d.Unified, want)
 			}
-			jsonText := run(t, "", "change", "diff", "README", "--repo", dir, "--from", tc.from, "--to", tc.to, "--output", "json")
-			got := decode[DiffResult](t, jsonText)
-			if len(got.Files) != 1 || got.Reversed != tc.reverse {
-				t.Fatalf("CLI %+v", got)
-			}
 			for _, f := range d.Files {
 				if f.Binary && f.NewPath == "staged-binary" && f.NewSize != 5 {
 					t.Fatalf("index binary size %+v", f)
@@ -228,18 +171,19 @@ func TestDiffMutableShapes(t *testing.T) {
 			diffArtifact(t, tc.from+"-"+tc.to+".json", string(b)+"\n")
 		})
 	}
-	got := run(t, "", "change", "diff", "untracked space", "--repo", dir)
+	dUntracked := fixtureDiff(t, dir, "HEAD", "WORKTREE", DiffOptions{Path: "untracked space", Context: 3, MaxLines: 100, Plain: true})
 	want := diffOracle(t, dir, true, "--no-index", "--", "/dev/null", "untracked space")
-	if got != want {
-		t.Fatalf("untracked default pair\nGOT %s\nWANT %s", got, want)
+	if dUntracked.Unified != want {
+		t.Fatalf("untracked default pair\nGOT %s\nWANT %s", dUntracked.Unified, want)
 	}
 	for _, f := range fixtureDiff(t, dir, "HEAD", "WORKTREE", DiffOptions{Context: 3, MaxLines: 100}).Files {
 		if f.NewPath == "untracked-binary" && (!f.Binary || f.OldSize != 0 || f.NewSize != 6) {
 			t.Fatalf("untracked binary size %+v", f)
 		}
 	}
-	if got := run(t, "", "change", "diff", "./README", "--repo", dir); got != diffOracle(t, dir, false, "HEAD", "--", "README") {
-		t.Fatalf("relative path output %s", got)
+	dRel := fixtureDiff(t, dir, "HEAD", "WORKTREE", DiffOptions{Path: "./README", Context: 3, MaxLines: 100, Plain: true})
+	if dRel.Unified != diffOracle(t, dir, false, "HEAD", "--", "README") {
+		t.Fatalf("relative path output %s", dRel.Unified)
 	}
 }
 
@@ -255,10 +199,7 @@ func TestDiffMergeFirstParentAndLiteralPath(t *testing.T) {
 	sh(t, dir, "add", ".")
 	sh(t, dir, "commit", "-qm", "main")
 	sh(t, dir, "merge", "--no-ff", "-qm", "merge topic", "topic")
-	if got, want := run(t, "", "commit", "diff", "HEAD", "--repo", dir), diffOracle(t, dir, false, "HEAD^1", "HEAD", "--"); got != want {
-		t.Fatalf("merge patch\nGOT %s\nWANT %s", got, want)
-	}
-	got := decode[DiffResult](t, run(t, "", "change", "diff", "star*file", "--from", "HEAD^1", "--to", "HEAD", "--repo", dir, "--output", "json"))
+	got := fixtureDiff(t, dir, "HEAD^1", "HEAD", DiffOptions{Path: "star*file", Context: 3, MaxLines: 100})
 	if len(got.Files) != 1 || got.Files[0].NewPath != "star*file" {
 		t.Fatalf("glob path expanded %+v", got)
 	}
@@ -324,10 +265,10 @@ func TestDiffSuppressesExternalProgramsAndWrites(t *testing.T) {
 	write(t, dir, "README", "changed\n")
 	write(t, dir, "untracked", "new\n")
 	before := diffRepositoryFiles(t, dir)
-	got := run(t, "", "change", "diff", "README", "--repo", dir)
+	d := fixtureDiff(t, dir, "HEAD", "WORKTREE", DiffOptions{Path: "README", Context: 3, MaxLines: defaultDiffLines, Plain: true})
 	want := diffOracle(t, dir, false, "HEAD", "--", "README")
-	if got != want || !strings.Contains(got, "--- a/README") {
-		t.Fatalf("pinned output\n%s", got)
+	if d.Unified != want || !strings.Contains(d.Unified, "--- a/README") {
+		t.Fatalf("pinned output\n%s", d.Unified)
 	}
 	fixtureDiff(t, dir, "HEAD", "WORKTREE", DiffOptions{Context: 3, MaxLines: defaultDiffLines})
 	after := diffRepositoryFiles(t, dir)
@@ -385,50 +326,19 @@ func TestDiffLimitsAndWireModel(t *testing.T) {
 	}
 }
 
-func TestDiffDegenerateRootUnbornAndSettings(t *testing.T) {
+func TestDiffDegenerateRootUnborn(t *testing.T) {
 	dir := newRepo(t, "root")
-	root := sh(t, dir, "rev-parse", "HEAD")
-	empty := sh(t, dir, "hash-object", "-t", "tree", "/dev/null")
-	if got, want := run(t, "", "commit", "diff", root, "--repo", dir), diffOracle(t, dir, false, empty, root, "--"); got != want {
-		t.Fatalf("root patch\nGOT %s\nWANT %s", got, want)
-	}
 	for _, side := range []string{"HEAD", "WORKTREE", "INDEX"} {
 		d := fixtureDiff(t, dir, side, side, DiffOptions{Context: 3, MaxLines: 100})
 		if len(d.Files) != 0 || d.Unified != "" {
 			t.Fatalf("equal sides %+v", d)
 		}
 	}
-	got := decode[DiffResult](t, run(t, "", "change", "diff", "README", "--from", "missing", "--to", "HEAD", "--repo", dir, "--output", "json"))
-	if got.Comparison.Available || got.Comparison.Reason == "" || len(got.Files) != 0 {
-		t.Fatalf("unavailable %+v", got)
-	}
-	for _, args := range [][]string{
-		{"change", "diff", "README", "--context", "-1"},
-		{"change", "diff", "../escape"},
-		{"change", "diff", "README", "--pair", "dirty", "--from", "HEAD"},
-		{"commit", "diff", "WORKTREE"},
-	} {
-		if _, _, err := try("", append(args, "--repo", dir)...); err == nil {
-			t.Errorf("accepted %v", args)
-		}
-	}
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.r.Settings().Int("comparison.diff.context") != 3 || a.r.Settings().Int("comparison.diff.max-lines") != defaultDiffLines {
-		t.Fatal("setting defaults")
-	}
-	for name, value := range map[string]string{"comparison.diff.context": "-1", "comparison.diff.max-lines": "0"} {
-		if err := a.r.Settings().Set(name, value); err == nil {
-			t.Errorf("accepted %s=%s", name, value)
-		}
-	}
-	for _, key := range []string{"change.diff", "commit.diff"} {
-		op := a.r.Operations.At(ochazuke.Key(key))
-		if op.HistoryKind != ochazuke.HistoryFetch || !op.Quiet {
-			t.Fatalf("read registration %+v", op)
-		}
+	r := compareResolver(t, dir, compareDefaults())
+	p := r.Show("", "missing", "HEAD")[0]
+	got, err := BuildDiff(t.Context(), p, DiffOptions{Path: "README", Context: 3, MaxLines: 100})
+	if err != nil || got.Comparison.Available || got.Comparison.Reason == "" || len(got.Files) != 0 {
+		t.Fatalf("unavailable %+v %v", got, err)
 	}
 	unborn := filepath.Join(t.TempDir(), "unborn")
 	if err := os.MkdirAll(unborn, 0o755); err != nil {
@@ -438,7 +348,7 @@ func TestDiffDegenerateRootUnbornAndSettings(t *testing.T) {
 	write(t, unborn, "staged", "first\n")
 	sh(t, unborn, "add", "staged")
 	before := diffRepositoryFiles(t, unborn)
-	got = decode[DiffResult](t, run(t, "", "change", "diff", "staged", "--repo", unborn, "--output", "json"))
+	got = fixtureDiff(t, unborn, "HEAD", "WORKTREE", DiffOptions{Path: "staged", Context: 3, MaxLines: 100})
 	if len(got.Files) != 1 || got.Files[0].Status != "A" || got.Files[0].Added != 1 {
 		t.Fatalf("unborn %+v", got)
 	}

@@ -502,3 +502,95 @@ func DeleteBranch(ctx context.Context, dir, name string, force bool) error {
 	}
 	return err
 }
+
+// StagePath stages a single path in the index.
+func StagePath(ctx context.Context, dir, path string) error {
+	if path == "" {
+		return errors.New("path is required")
+	}
+	_, err := git(ctx, writeTimeout, dir, "add", "--", path)
+	return err
+}
+
+// UnstagePath unstages a single path from the index without modifying the working tree.
+func UnstagePath(ctx context.Context, dir, path string) error {
+	if path == "" {
+		return errors.New("path is required")
+	}
+	_, err := git(ctx, writeTimeout, dir, "reset", "HEAD", "--", path)
+	if err != nil {
+		// Unborn HEAD: fall back to git rm --cached.
+		if _, err2 := git(ctx, writeTimeout, dir, "rm", "--cached", "--", path); err2 == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// StageAll stages all working tree changes (including untracked files).
+func StageAll(ctx context.Context, dir string) error {
+	_, err := git(ctx, writeTimeout, dir, "add", "-A")
+	return err
+}
+
+// UnstageAll resets the entire index to HEAD.
+func UnstageAll(ctx context.Context, dir string) error {
+	_, err := git(ctx, writeTimeout, dir, "reset", "HEAD")
+	return err
+}
+
+// CommitChanges commits currently staged changes with message.
+func CommitChanges(ctx context.Context, dir, message string) (string, error) {
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		return "", errors.New("commit message is required")
+	}
+	out, err := git(ctx, writeTimeout, dir, "commit", "-m", msg)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// CommitDiff returns the unified diff for a single commit (against its first parent or empty tree).
+func CommitDiff(ctx context.Context, dir, sha string, contextLines int) (string, error) {
+	if err := ValidRef(sha); err != nil {
+		return "", err
+	}
+	if contextLines < 0 {
+		contextLines = 3
+	}
+	out, err := git(ctx, readTimeout, dir, "-c", "core.quotePath=false", "show", "--no-color", "--no-ext-diff", "--no-textconv", fmt.Sprintf("-U%d", contextLines), "--format=", sha, "--")
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// FetchRemotes validates and fetches each named remote sequentially with --prune.
+func FetchRemotes(ctx context.Context, dir string, remotes, known []string, run gitRunner, onFetched func(string)) error {
+	if len(remotes) == 0 {
+		return errors.New("at least one remote is required")
+	}
+	knownSet := make(map[string]bool, len(known))
+	for _, r := range known {
+		knownSet[r] = true
+	}
+	for _, remote := range remotes {
+		if !knownSet[remote] {
+			return fmt.Errorf("unknown remote %q", remote)
+		}
+	}
+	if run == nil {
+		run = git
+	}
+	for _, remote := range remotes {
+		if _, err := run(ctx, writeTimeout, dir, "fetch", "--prune", "--", remote); err != nil {
+			return err
+		}
+		if onFetched != nil {
+			onFetched(remote)
+		}
+	}
+	return nil
+}

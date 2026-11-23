@@ -2,15 +2,12 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
-
-	"ofam.dev/ochazuke"
 )
 
 func changeFixture(t *testing.T) string {
@@ -52,22 +49,6 @@ func changeFixture(t *testing.T) string {
 	return dir
 }
 
-func changeData(t *testing.T, row ochazuke.ListItem) Change {
-	t.Helper()
-	if c, ok := row.Data.(Change); ok {
-		return c
-	}
-	out, err := json.Marshal(row.Data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var c Change
-	if err := json.Unmarshal(out, &c); err != nil {
-		t.Fatal(err)
-	}
-	return c
-}
-
 func readChanges(t *testing.T, dir, from, to string) ChangeList {
 	t.Helper()
 	list, err := ReadChanges(context.Background(), dir, listPair(t, dir, from, to), false)
@@ -94,18 +75,6 @@ func TestChangeDirtyMatchesGitStatusBytes(t *testing.T) {
 	if got.String() != string(want) {
 		t.Fatalf("paths/letters/order differ:\ngot  %q\nwant %q", got.String(), want)
 	}
-	rows := decode[[]ochazuke.ListItem](t, run(t, "", "change", "list", "--pair", "dirty", "--repo", dir))
-	got.Reset()
-	for _, row := range rows[:len(rows)-1] {
-		file := changeData(t, row)
-		got.WriteString(file.Status + " " + file.Path + "\x00")
-		if file.OldPath != "" {
-			got.WriteString(file.OldPath + "\x00")
-		}
-	}
-	if got.String() != string(want) {
-		t.Fatalf("CLI paths/letters/order differ:\ngot %q\nwant %q", got.String(), want)
-	}
 	byPath := map[string]Change{}
 	for _, file := range list.Files {
 		byPath[file.Path] = file
@@ -120,14 +89,13 @@ func TestChangeDirtyMatchesGitStatusBytes(t *testing.T) {
 	if byPath["copied"].Status != "A " || byPath["copied"].Added != 4 {
 		t.Fatalf("status copy is an index addition: %+v", byPath["copied"])
 	}
-	if list.Totals.Files != len(list.Files) || list.Totals.Binary != 1 || rows[len(rows)-1].Cells[0] != "total" {
-		t.Fatalf("totals: %+v rows %+v", list.Totals, rows)
+	if list.Totals.Files != len(list.Files) || list.Totals.Binary != 1 {
+		t.Fatalf("totals: %+v", list.Totals)
 	}
 }
 
 func TestChangeCommitTypesCopiesAndBinary(t *testing.T) {
 	dir := changeFixture(t)
-	// Default -C considers modified sources, without scanning every unchanged file.
 	write(t, dir, "copy source", "copy one\ncopy two\ncopy three\ncopy four\nsource edit\n")
 	sh(t, dir, "add", "-A")
 	sh(t, dir, "commit", "-q", "-m", "all types")
@@ -149,84 +117,33 @@ func TestChangeCommitTypesCopiesAndBinary(t *testing.T) {
 	if byPath["copied"].Added != 0 || byPath["copied"].Removed != 0 {
 		t.Fatalf("copy counts: %+v", byPath["copied"])
 	}
-	row := changeItem(byPath["binary"])
-	if row.Cells[2] != "bin" || row.Cells[3] != "bin" {
-		t.Fatalf("binary: %+v", row)
+	add, rem := changeCountsDisplay(byPath["binary"])
+	if add != "bin" || rem != "bin" {
+		t.Fatalf("binary display: %q %q", add, rem)
 	}
-	if changeItem(byPath["renamed target"]).Cells[1] != "rename source → renamed target" {
+	if changePathDisplay(byPath["renamed target"]) != "rename source → renamed target" {
 		t.Fatal("rename display")
-	}
-	for _, format := range []string{"table", "markdown", "toon"} {
-		out := run(t, "", "change", "list", "--from", "HEAD~1", "--to", "HEAD", "--repo", dir, "--format", format)
-		if !strings.Contains(out, "bin") || !strings.Contains(out, "total") || !strings.Contains(out, "copy source → copied") {
-			t.Fatalf("%s: %s", format, out)
-		}
 	}
 }
 
-func TestChangeCopyDetectionSetting(t *testing.T) {
+func TestChangeCopyDetectionHarder(t *testing.T) {
 	isolateCompare(t)
 	dir := newRepo(t, "r")
 	write(t, dir, "copied", "hello\n")
 	sh(t, dir, "add", "copied")
 	sh(t, dir, "commit", "-q", "-m", "copy an unchanged source")
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.r.Config().Disable()
-	const setting = "comparison.files.find-copies-harder"
-	if a.r.Settings().Bool(setting) {
-		t.Fatal("harder copy search must default to false")
-	}
-	// The read helper consumes exactly these extra argv words. Default -C
-	// keeps ordinary copy detection without scanning every unchanged source.
-	args := commitChangeArgs(a.r.Settings().Bool(setting), "base", "tip")
+	args := commitChangeArgs(false, "base", "tip")
 	if slices.Contains(args, "--find-copies-harder") || !slices.Equal(args, []string{"-C", "base", "tip"}) {
 		t.Fatalf("default commit diff argv: %v", args)
 	}
-	for _, harder := range []bool{false, true, false} {
-		if _, err := a.r.Settings().SetSession(setting, harder); err != nil {
-			t.Fatal(err)
-		}
-		if got := slices.Contains(commitChangeArgs(a.r.Settings().Bool(setting)), "--find-copies-harder"); got != harder {
-			t.Fatalf("setting=%v, harder argv flag=%v", harder, got)
-		}
-		want := "A"
-		if harder {
-			want = "C"
-		}
-		for _, command := range [][]string{
-			{"change", "list", "--from", "HEAD~1", "--to", "HEAD"},
-			{"comparison", "files", "--from", "HEAD~1", "--to", "HEAD"},
-			{"commit", "files", "HEAD"},
-			{"change", "inspect", "copied", "--from", "HEAD~1", "--to", "HEAD"},
-		} {
-			var out, stderr strings.Builder
-			a.Stdout, a.Stderr = &out, &stderr
-			if err := a.Shell().Run(context.Background(), append(command, "--repo", dir)); err != nil {
-				t.Fatal(err)
-			}
-			var file Change
-			if command[1] == "inspect" {
-				file = decode[Change](t, out.String())
-			} else {
-				rows := decode[[]ochazuke.ListItem](t, out.String())
-				if len(rows) != 2 {
-					t.Fatalf("%v: %s", command, &out)
-				}
-				file = changeData(t, rows[0])
-			}
-			if file.Path != "copied" || file.Status != want || stderr.Len() != 0 {
-				t.Fatalf("setting=%v %v: %+v; %s", harder, command, file, &stderr)
-			}
-			if harder && file.OldPath != "README" {
-				t.Fatalf("copy source: %+v", file)
-			}
-			if !harder && file.Added != 1 {
-				t.Fatalf("addition count: %+v", file)
-			}
-		}
+	pair := listPair(t, dir, "HEAD~1", "HEAD")
+	plain, err := ReadChanges(context.Background(), dir, pair, false)
+	if err != nil || len(plain.Files) != 1 || plain.Files[0].Status != "A" {
+		t.Fatalf("default copy detection: %+v %v", plain, err)
+	}
+	harder, err := ReadChanges(context.Background(), dir, pair, true)
+	if err != nil || len(harder.Files) != 1 || harder.Files[0].Status != "C" || harder.Files[0].OldPath != "README" {
+		t.Fatalf("harder copy detection: %+v %v", harder, err)
 	}
 }
 
@@ -300,11 +217,10 @@ func TestChangeUnbornAndArbitraryBase(t *testing.T) {
 	}
 }
 
-func TestChangeShowCopyAndPinnedFlags(t *testing.T) {
+func TestChangePinnedFlagsIgnoreDrivers(t *testing.T) {
 	dir := changeFixture(t)
 	marker := filepath.Join(t.TempDir(), "executed")
 	driver := filepath.Join(t.TempDir(), "driver")
-	// Paths are generated by TempDir and contain no shell quotes.
 	if err := os.WriteFile(driver, []byte("#!/bin/sh\nprintf bad > '"+marker+"'\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -313,34 +229,18 @@ func TestChangeShowCopyAndPinnedFlags(t *testing.T) {
 	sh(t, dir, "config", "core.pager", driver)
 	sh(t, dir, "config", "diff.relative", "true")
 	write(t, dir, ".gitattributes", "README diff=custom\n")
-	file := decode[Change](t, run(t, "", "change", "inspect", "README", "--pair", "dirty", "--repo", dir))
-	if file.Path != "README" || file.Status != "MM" || file.Added != 2 {
-		t.Fatalf("show %+v", file)
+	list := readChanges(t, dir, "HEAD", "WORKTREE")
+	var found bool
+	for _, f := range list.Files {
+		if f.Path == "README" && f.Status == "MM" && f.Added == 2 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("README missing: %+v", list.Files)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("diff driver ran: %v", err)
-	}
-	a, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.r.Config().Disable()
-	var out, stderr strings.Builder
-	a.Stdout, a.Stderr = &out, &stderr
-	if err := a.Shell().Run(context.Background(), []string{"change", "yank", "README", "--repo", dir}); err != nil {
-		t.Fatal(err)
-	}
-	if got := a.r.Registers().Named["\""].Yank.Text; got != "README" {
-		t.Fatalf("copy %q", got)
-	}
-	for _, args := range [][]string{
-		{"change", "inspect", "missing", "--repo", dir},
-		{"change", "list", "--pair", "dirty", "--from", "HEAD", "--repo", dir},
-		{"commit", "list", "--limit", "-1", "--repo", dir},
-	} {
-		if _, _, err := try("", args...); err == nil {
-			t.Fatalf("accepted %v", args)
-		}
 	}
 }
 
@@ -386,7 +286,6 @@ func TestChangeConflictStatusAndCommittedReverse(t *testing.T) {
 			t.Fatalf("reverse addition %+v", f)
 		}
 	}
-	// A conflict is left in this temporary fixture only.
 	_, err := git(context.Background(), readTimeout, dir, "merge", "--no-ff", "feature", "-m", "conflict")
 	if err == nil {
 		t.Fatal("fixture did not conflict")

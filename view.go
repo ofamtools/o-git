@@ -2,193 +2,389 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"slices"
+	"strconv"
 	"strings"
-	"time"
+	"unicode/utf8"
 
-	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
-	"ofam.dev/ochazuke"
-	ocli "ofam.dev/ochazuke/cli"
+	"ofam.dev/ochazuke/core"
+	"ofam.dev/ochazuke/ui"
+	"ofam.dev/ochazuke/widgets/form"
+	"ofam.dev/ochazuke/widgets/picker"
+	"ofam.dev/ochazuke/widgets/table"
 )
 
-// The Git page: a status line, then the repo list on the left and, on the
-// right, the shown repository's worktrees, its branches and the detail of
-// the focused row (stacked below stackWidth columns). The panel holding
-// the focus has the accent border. The divider between the repo list and
-// the rest follows the page's pane keys (ctrl+w >/< move it, ctrl+w = resets;
-// ochazuke's Runtime.PaneLayout): the repo list's width side by side, its
-// height stacked, the other panels sharing what is left as before.
-
-// dataPage is the Git page as the catalog declares it (ocli.DeclarePage),
-// so a host (mtm, nabe) draws it from o-git's rows through ocli.MountPage:
-// the repo, branch and worktree lists split beside the selected row's
-// record. The host fills every list from repo.lists, so its branch and
-// worktree lists hold every repository's rows, not only the selected one's.
-// The shared record form is the detail; Fields retain the text fallback
-// when detail.show-form is off.
-func dataPage() ocli.CatalogPage {
-	return ocli.CatalogPage{
-		ID: pageID, Title: "Git", Layout: ocli.LayoutSplit,
-		Lists: []ocli.CatalogList{
-			{ID: reposID, Noun: "repo", Title: "Repositories"},
-			{ID: branchesID, Noun: "branch", Title: "Branches"},
-			{ID: worktreesID, Noun: "worktree", Title: "Worktrees"},
-		},
-		Detail: &ocli.CatalogDetail{Kind: ocli.DetailRecordForm, Fields: []string{
-			"name", "repo", "path", "branch", "status", "error", "head",
-			"commit", "subject", "author", "date",
-			"current", "worktree", "main", "upstream", "gone", "ahead", "behind", "merged",
-			"staged", "unstaged", "untracked", "conflicts", "changes",
-			"detached", "bare", "locked", "prunable",
-		}},
-	}
+type geom struct {
+	listW, listH, listRows       int
+	detailW, detailH, detailRows int
+	side                         bool
 }
 
-// stackWidth is the page width below which the panels stack.
-const stackWidth = 70
-
-func (a *App) render(r *ochazuke.Runtime, width, height int) ochazuke.Block {
-	s := a.m.Styles()
-	l := r.PaneLayout(pageID, ochazuke.Layout{Width: width, Height: height, Styles: s})
-	status := s.Muted.Render(ansi.Truncate(a.statusLine(), width, "…"))
-	bh := max(0, height-1)
-	if bh < 8 || width < 20 {
-		return ochazuke.Text(status)
+func (env *Env) geometry(a *App, w, h int) geom {
+	if w <= 0 || h <= 0 {
+		w, h = 120, 32
 	}
-	panel := func(title string, list *ochazuke.Collection, w, h int) ochazuke.Block {
-		cw, ch := ochazuke.PanelContentSize(w, h)
-		return l.PanelBlock(title, ochazuke.Text(list.View(cw, ch)), w, h, list.Focused())
+	body := h - 3
+	if a.Typing {
+		body--
 	}
-	detail := func(w, h int) ochazuke.Block {
-		cw, _ := ochazuke.PanelContentSize(w, h)
-		return l.PanelBlock("Detail", ochazuke.Text(ansi.Hardwrap(a.detailText(), max(1, cw), true)), w, h, false)
+	body = max(body, 4)
+	g := geom{listW: w, listH: body, detailW: w, detailH: body}
+	if w >= env.StackW {
+		g.side = true
+		g.listW = int(math.Round(float64(max(0, w-1)) * a.Ratio))
+		g.detailW = max(0, w-1-g.listW)
+	} else {
+		g.listH = int(math.Round(float64(max(0, body-1)) * a.Ratio))
+		g.detailH = max(0, body-1-g.listH)
 	}
-	name := a.currentName
-	if name != "" {
-		name = " " + name
-	}
-	if width < stackWidth {
-		rh0 := bh * 3 / 10
-		rh := l.Divide(rh0, bh, ochazuke.PaneMinHeight)
-		// The worktrees and branches keep their share of the rest.
-		wh, brh := bh/5*(bh-rh)/(bh-rh0), bh/4*(bh-rh)/(bh-rh0)
-		blocks := []ochazuke.Block{
-			panel(fmt.Sprintf("Repos %d", a.repos.Len()), a.repos, width, rh),
-			panel("Worktrees"+name, a.worktrees, width, wh),
-			panel("Branches"+name, a.branches, width, brh),
-			detail(width, bh-rh-wh-brh),
-		}
-		texts := make([]string, len(blocks))
-		for i, b := range blocks {
-			texts[i] = b.Text
-		}
-		return ochazuke.Text(status + "\n" + strings.Join(texts, "\n"))
-	}
-	lw := l.Divide(min(max(30, width*2/5), width-40), width-1, ochazuke.PaneMinWidth)
-	rw := width - lw - 1
-	left := panel(fmt.Sprintf("Repos %d", a.repos.Len()), a.repos, lw, bh)
-	wh := max(4, bh/4)
-	bhh := max(4, bh*7/20)
-	dh := bh - wh - bhh
-	right := strings.Join([]string{
-		panel("Worktrees"+name, a.worktrees, rw, wh).Text,
-		panel("Branches"+name, a.branches, rw, bhh).Text,
-		detail(rw, dh).Text,
-	}, "\n")
-	return ochazuke.Text(status + "\n" + lipgloss.JoinHorizontal(lipgloss.Top, left.Text, " ", right))
+	g.listRows = max(g.listH-2, 1)
+	g.detailRows = max(g.detailH-2, 1)
+	return g
 }
 
-// statusLine is the line above the panels: how many repositories, the
-// shown one, and what is loading.
-func (a *App) statusLine() string {
-	parts := []string{fmt.Sprintf("%d repos", a.repos.Len())}
-	if s := a.shown; s != nil {
-		parts = append(parts, s.Name+" "+tilde(s.Path)+" on "+branchText(s.TreeStatus)+" "+changesText(s.TreeStatus))
-	}
-	if a.loading != "" {
-		parts = append(parts, "reading "+tilde(a.loading)+"…")
-	}
-	if a.listErr != nil {
-		parts = append(parts, "error: "+a.listErr.Error())
-	}
-	return strings.Join(parts, "  ·  ")
+func textW(s string) int { return utf8.RuneCountInString(s) }
+
+func textNode(t, tone string) ui.ViewNode {
+	return ui.ViewNode{Kind: ui.KindText, Tone: tone, Props: map[string]any{"text": t}}
 }
 
-// detailText describes the focused row: a repository, a worktree or a
-// branch; on an empty list, the shown repository.
-func (a *App) detailText() string {
-	var data any
-	if inst := a.r.Instances[a.r.BaseFocus()]; inst != nil {
-		data = inst.Data
+func clip(s string, w int) string {
+	if r := []rune(s); w > 1 && len(r) > w {
+		return string(r[:w-1]) + "…"
 	}
-	if data == nil && a.shown != nil {
-		data = *a.shown
-	}
-	var b strings.Builder
-	line := func(key, value string) {
-		if value != "" {
-			fmt.Fprintf(&b, "%-9s %s\n", key, value)
-		}
-	}
-	switch d := data.(type) {
-	case Repo:
-		line("repo", d.Name+"  "+tilde(d.Path))
-		line("status", d.Status)
-		line("error", d.Error)
-		if d.Error == "" {
-			line("branch", strings.TrimSpace(branchText(d.TreeStatus)+" "+shortSHA(d.Head)))
-			if d.Upstream != "" {
-				line("upstream", d.Upstream+" "+syncText(d.Upstream, d.Gone, d.Ahead, d.Behind))
-			}
-			line("changes", changeWords(d.TreeStatus))
-		}
-	case WorktreeRow:
-		line("worktree", tilde(d.Path))
-		line("branch", strings.TrimSpace(worktreeCells(d)[0]+" "+shortSHA(d.Head)))
-		line("status", worktreeState(d))
-		line("locked", d.Locked)
-		line("prunable", d.Prunable)
-		line("error", d.Error)
-	case BranchRow:
-		name := d.Name
-		if d.Current {
-			name += " (checked out here)"
-		}
-		line("branch", name)
-		line("worktree", tilde(d.Worktree))
-		if d.Upstream != "" {
-			line("upstream", d.Upstream+" "+syncText(d.Upstream, d.Gone, d.Ahead, d.Behind))
-		}
-		merged := "not merged into HEAD"
-		if d.Merged {
-			merged = "merged into HEAD"
-		}
-		line("commit", shortSHA(d.Commit)+" "+merged)
-		line("subject", d.Subject)
-		if d.Date != 0 {
-			line("author", d.Author+", "+time.Unix(d.Date, 0).Format("2006-01-02 15:04")+" ("+age(a.Now(), d.Date)+" ago)")
-		}
-	default:
-		if a.repos.Len() == 0 && a.loading == "" {
-			return "No repositories: o-proj lists none, and no --path was given."
-		}
-	}
-	return strings.TrimRight(b.String(), "\n")
+	return s
 }
 
-// changeWords is a status's changes in words, the nonzero kinds only.
-func changeWords(s TreeStatus) string {
+func flatLine(s string) string {
+	return strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
+}
+
+func (env *Env) view(s core.State) ui.ViewNode {
+	a := appOf(s)
+	w := s.Width
+	if w <= 0 {
+		w = 120
+	}
+	g := env.geometry(&a, s.Width, s.Height)
+
+	list := a.List.Copy()
+	list.PageSize = g.listRows
+	listNode := list.View(nodeList)
+	listNode.Scope = "list"
+
+	var detailNode ui.ViewNode
+	if a.UseMarkdown {
+		md := a.Detail
+		md.PageSize = g.detailRows
+		detailNode = md.View(nodeDetail)
+	} else {
+		dm := a.Diff
+		dm.PageSize = g.detailRows
+		dm.Width = max(g.detailW-2, 20)
+		detailNode = dm.View(nodeDetail)
+	}
+
+	axis := "horizontal"
+	if !g.side {
+		axis = "vertical"
+	}
+	body := ui.ViewNode{
+		ID:       "body",
+		Kind:     ui.KindSplit,
+		Ratio:    a.Ratio,
+		Gap:      1,
+		Props:    map[string]any{"axis": axis},
+		Children: []ui.ViewNode{listNode, detailNode},
+	}
+
+	children := []ui.ViewNode{a.titleLine(w), body}
+	if a.Typing {
+		children = append(children, a.inputNode())
+	}
+	children = append(children, a.infoLine(s, &list, w), env.statusLine(&a, w))
+	root := ui.ViewNode{ID: "root", Kind: ui.KindVStack, Children: []ui.ViewNode{
+		{ID: "page", Kind: ui.KindVStack, Children: children},
+	}}
+	for _, m := range s.Modals {
+		root.Children = append(root.Children, env.modalView(s, m))
+	}
+	return root
+}
+
+func (a *App) titleLine(w int) ui.ViewNode {
+	pane, tone := " CHANGES ", "badge"
+	switch a.Tab {
+	case tabCommits:
+		pane = " COMMITS "
+	case tabBranches:
+		pane = " BRANCHES "
+	case tabCompare:
+		pane = " COMPARE "
+	}
+	if a.Focus == nodeDetail {
+		if a.UseMarkdown {
+			pane, tone = " DETAIL ", "badge.accent"
+		} else {
+			pane, tone = " DIFF ", "badge.accent"
+		}
+	}
+	parts := []string{
+		" o-git",
+		a.RepoName,
+		branchText(a.RepoStatus),
+		changesText(a.RepoStatus),
+	}
+	if a.RepoStatus.Upstream != "" {
+		parts = append(parts, syncText(a.RepoStatus.Upstream, a.RepoStatus.Gone, a.RepoStatus.Ahead, a.RepoStatus.Behind))
+	}
+	line := strings.Join(parts, " · ") + " "
+	from := textW(line)
+	line += pane
+	spans := []ui.ToneSpan{{From: 0, To: from, Tone: "title"}, {From: from, To: textW(line), Tone: tone}}
+	n := textNode(clip(line, w), "title")
+	n.Props["spans"] = spans
+	return n
+}
+
+func (a *App) inputNode() ui.ViewNode {
+	label := "/ filter [" + string(a.Match) + "]"
+	line := a.QueryLine
+	line.Sync(a.Query)
+	return ui.ViewNode{ID: nodeFilter, Kind: ui.KindInput, Focusable: true, Title: label, Props: map[string]any{
+		"value": a.Query, "cursor": line.Cursor,
+		"placeholder": "type to filter · enter keeps · esc clears · tab/alt+m match mode · ↑↓ move",
+	}}
+}
+
+func (a *App) infoLine(s core.State, list *table.Model, w int) ui.ViewNode {
 	var parts []string
-	for _, p := range []struct {
-		n    int
-		what string
-	}{{s.Staged, "staged"}, {s.Unstaged, "unstaged"}, {s.Untracked, "untracked"}, {s.Conflicts, "conflicted"}} {
-		if p.n > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s", p.n, p.what))
+	items := list.Items()
+	total := len(a.base)
+	pos := "empty"
+	if len(items) > 0 {
+		pos = fmt.Sprintf("%d/%d", list.SelectedIdx+1, len(items))
+	}
+	if len(list.Filtered()) != total {
+		pos += fmt.Sprintf(" (%d of %d)", len(list.Filtered()), total)
+	}
+	parts = append(parts, pos)
+
+	tone := "muted"
+	if a.Query != "" || a.Typing {
+		parts = append(parts, fmt.Sprintf("filter %s %q", a.Match, a.Query))
+	}
+	if a.FilterErr != "" {
+		parts = append(parts, "regex error: "+a.FilterErr)
+		tone = "error"
+	}
+	if a.List.SortField != "" && a.List.SortDir != table.SortNone {
+		parts = append(parts, sortLabel(a))
+	}
+	if !a.UseMarkdown {
+		parts = append(parts, "diff:"+string(a.Diff.Mode))
+	}
+	if in := s.Input; in.Count != nil || len(in.Prefix) > 0 {
+		p := strings.Join(in.Prefix, " ")
+		if in.Count != nil {
+			p = strconv.Itoa(*in.Count) + " " + p
+		}
+		parts = append(parts, "pending "+strings.TrimSpace(p))
+	}
+	return textNode(clip(" "+strings.Join(parts, " · "), w), tone)
+}
+
+func (env *Env) statusLine(a *App, w int) ui.ViewNode {
+	if a.Status != "" {
+		return textNode(clip(" "+flatLine(a.Status), w), a.Tone)
+	}
+	if a.Focus == nodeDetail {
+		if a.UseMarkdown {
+			return textNode(clip(" DETAIL · j/k scroll · ]/[ headings · esc/tab list · ? help", w), "muted")
+		}
+		return textNode(clip(" DIFF · j/k scroll · ]/[ hunks · d unified/split · z a fold · y yank · esc/tab list · ? help", w), "muted")
+	}
+	hint := " ? help · : commands · 1 changes · 2 commits · 3 branches · 4 compare · / filter · s sort · space stage · c commit · b checkout · f/t compare · d diff · q quit"
+	return textNode(clip(hint, w), "muted")
+}
+
+func formWindow(m *form.Model, h, errLines int) *form.Model {
+	if h <= 0 {
+		h = 32
+	}
+	n := len(m.Specs)
+	size := max(h-2-1-2-errLines, 1)
+	if n <= size {
+		return m
+	}
+	start := min(max(m.ActiveIdx-size/2, 0), n-size)
+	w := *m
+	w.Specs = m.Specs[start : start+size]
+	w.ActiveIdx = m.ActiveIdx - start
+	w.Title = fmt.Sprintf("%s · fields %d-%d of %d", m.Title, start+1, start+size, n)
+	return &w
+}
+
+func (env *Env) modalView(s core.State, f core.Frame) ui.ViewNode {
+	switch f.ID {
+	case modalPalette:
+		m, _ := f.Data.(*picker.Model)
+		if m == nil {
+			break
+		}
+		return ui.ViewNode{ID: "palette.overlay", Kind: ui.KindOverlay, Scope: "palette", Title: "Command palette · " + string(m.MatchMode),
+			Props:    map[string]any{"widthPct": 70, "heightPct": 70},
+			Children: []ui.ViewNode{m.View(modalPalette), textNode("enter runs · esc closes · tab/alt+m match mode · ↑↓ move", "muted")}}
+	case modalChoose:
+		ch, ok := f.Data.(choice)
+		if !ok || ch.M == nil {
+			break
+		}
+		return ui.ViewNode{ID: "choose.overlay", Kind: ui.KindOverlay, Scope: "choose", Title: ch.M.Title + " · " + string(ch.M.MatchMode),
+			Props:    map[string]any{"widthPct": 70, "heightPct": 70},
+			Children: []ui.ViewNode{ch.M.View(modalChoose), textNode("enter chooses · esc closes · tab/alt+m match mode · ↑↓ move", "muted")}}
+	case modalHelp:
+		off, _ := f.Data.(int)
+		lines := env.helpLines()
+		off = min(max(off, 0), len(lines))
+		return ui.ViewNode{ID: modalHelp, Kind: ui.KindOverlay, Scope: "help", Focusable: true, Title: "Help · active key bindings",
+			Props:    map[string]any{"widthPct": 80, "heightPct": 85},
+			Children: []ui.ViewNode{textNode(strings.Join(lines[off:], "\n"), "text")}}
+	case modalForm:
+		gf, ok := f.Data.(gitFormData)
+		if !ok || gf.M == nil {
+			break
+		}
+		var errs []ui.ViewNode
+		for _, sp := range gf.M.Specs {
+			if e := gf.M.Errors[sp.Name]; e != "" {
+				errs = append(errs, textNode(sp.Name+": "+e, "error"))
+			}
+		}
+		win := formWindow(gf.M, s.Height, len(errs))
+		kids := append([]ui.ViewNode{win.View(modalForm)}, errs...)
+		kids = append(kids, textNode("type to edit · readline keys · ctrl+u clears · tab/↑↓ field · enter applies · esc cancels", "muted"))
+		return ui.ViewNode{ID: "form.overlay", Kind: ui.KindOverlay, Scope: "form", Title: win.Title, Props: map[string]any{"widthPct": 70}, Children: kids}
+	}
+	return ui.ViewNode{ID: f.ID + ".overlay", Kind: ui.KindOverlay, Children: []ui.ViewNode{textNode(f.ID, "muted")}}
+}
+
+// --- live help ----------------------------------------------------------------
+
+type keyHelp struct{ Keys, Command, Desc string }
+
+var helpSections = []struct {
+	mode, title string
+	chain       []core.ContextFrame
+}{
+	{"normal", "Tables (Changes, Commits, Branches, Compare)", []core.ContextFrame{{Scope: "list"}, {Scope: "app"}}},
+	{"normal", "Diff viewer (tab / enter)", []core.ContextFrame{{Scope: "diff"}, {Scope: "app"}}},
+	{"input", "Filter input (/)", []core.ContextFrame{{Scope: "list"}, {Scope: "app"}}},
+	{"palette", "Command palette (:)", []core.ContextFrame{{Scope: "palette"}, {Scope: "app"}}},
+	{"choose", "Picker (b, f, t)", []core.ContextFrame{{Scope: "choose"}, {Scope: "app"}}},
+	{"form", "Form (c, n)", []core.ContextFrame{{Scope: "form"}, {Scope: "app"}}},
+	{"help", "Help", []core.ContextFrame{{Scope: "help"}, {Scope: "app"}}},
+}
+
+var classSamples = map[string]string{
+	core.ClassDigit0:    "0",
+	core.ClassDigit:     "5",
+	core.ClassAlpha:     "x",
+	core.ClassPrintable: "x",
+	core.ClassPaste:     core.PasteKey,
+	core.ClassAny:       "x",
+}
+
+func resolveWinner(km *core.Keymap, chain []core.ContextFrame, mode string, keys []string) *core.Binding {
+	in := core.InputState{}
+	for i, k := range keys {
+		res := km.Resolve(core.KeyQuery{Chain: chain, Mode: mode, Input: in, Key: k, Text: k})
+		in = res.Input
+		last := i == len(keys)-1
+		switch {
+		case !last && res.Outcome == core.Pending:
+		case last && (res.Outcome == core.Matched || res.Outcome == core.PushedLayer):
+			return res.Trace.Winner
+		case last && res.Outcome == core.Pending && res.Trace.Winner != nil:
+			return res.Trace.Winner
+		default:
+			return nil
 		}
 	}
-	if len(parts) == 0 {
-		return "none"
+	return nil
+}
+
+func (env *Env) activeBindings(mode string, chain []core.ContextFrame) []keyHelp {
+	var out []keyHelp
+	seen := map[string]bool{}
+	for _, bd := range env.Bindings {
+		if bd.Hidden || bd.Unbind || (bd.Mode != mode && bd.Mode != "") || bd.Command == "" && bd.Layer == nil {
+			continue
+		}
+		keys, label := bd.Keys, strings.Join(bd.Keys, " ")
+		if len(keys) == 0 {
+			sample, ok := classSamples[bd.Class]
+			if !ok {
+				continue
+			}
+			keys, label = []string{sample}, "‹"+bd.Class+"›"
+			if bd.Class == core.ClassDigit0 {
+				label = "0"
+			}
+		}
+		if seen[label] {
+			continue
+		}
+		win := resolveWinner(env.Km, chain, mode, keys)
+		if win == nil || win.Command != bd.Command || !slices.Equal(win.Keys, bd.Keys) || win.Class != bd.Class {
+			continue
+		}
+		seen[label] = true
+		desc := bd.Hint
+		if spec, ok := env.Km.Commands.Lookup(bd.Command); ok && spec.Description != "" {
+			desc = spec.Description
+		}
+		out = append(out, keyHelp{Keys: label, Command: bd.Command, Desc: desc})
 	}
-	return strings.Join(parts, ", ")
+	return out
+}
+
+func keysByCommand(env *Env) map[string][]string {
+	out := map[string][]string{}
+	for _, sec := range helpSections {
+		if sec.mode != "normal" {
+			continue
+		}
+		for _, k := range env.activeBindings("normal", sec.chain) {
+			if !slices.Contains(out[k.Command], k.Keys) {
+				out[k.Command] = append(out[k.Command], k.Keys)
+			}
+		}
+	}
+	return out
+}
+
+func (env *Env) helpLines() []string {
+	var lines []string
+	for _, sec := range helpSections {
+		bs := env.activeBindings(sec.mode, sec.chain)
+		if len(bs) == 0 {
+			continue
+		}
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, sec.title)
+		for _, k := range bs {
+			lines = append(lines, fmt.Sprintf("  %-12s %s  (%s)", k.Keys, k.Desc, k.Command))
+		}
+	}
+	lines = append(lines, "",
+		"Counts prefix motions: 10j, 5G. Readline keys work in every input, picker and form.",
+		"User bindings, theme and settings load from $XDG_CONFIG_HOME/o-git or ~/.config/o-git.")
+	for _, n := range env.Notes {
+		lines = append(lines, "config: "+n)
+	}
+	return lines
 }

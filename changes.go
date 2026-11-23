@@ -6,8 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"ofam.dev/ochazuke"
 )
 
 // Change keeps paths unquoted and separate, including a rename/copy source.
@@ -350,26 +348,19 @@ func (l *ChangeList) count() {
 	}
 }
 
-func changeItem(f Change) ochazuke.ListItem {
-	path := f.Path
+func changePathDisplay(f Change) string {
 	if f.OldPath != "" {
-		path = f.OldPath + " → " + path
+		return f.OldPath + " → " + f.Path
 	}
-	added, removed := "+"+strconv.Itoa(f.Added), "-"+strconv.Itoa(f.Removed)
-	if f.Binary {
-		added, removed = "bin", "bin"
-	} else if f.Untracked {
-		added, removed = "", ""
-	}
-	return ochazuke.ListItem{ID: "change/" + f.Repo + ":" + f.Path, Noun: "change", Label: f.Status + " " + path, Data: f, Cells: []string{f.Status, path, added, removed}}
+	return f.Path
 }
 
-func (l ChangeList) Items(dir string) []ochazuke.ListItem {
-	rows := make([]ochazuke.ListItem, 0, len(l.Files)+1)
-	for _, file := range l.Files {
-		rows = append(rows, changeItem(file))
+func changeCountsDisplay(f Change) (added, removed string) {
+	if f.Binary {
+		return "bin", "bin"
 	}
-	t := l.Totals
-	rows = append(rows, ochazuke.ListItem{ID: "change-total/" + dir, Noun: "change", Label: fmt.Sprintf("%s, +%d -%d", counted(t.Files, "file"), t.Added, t.Removed), Data: t, Cells: []string{"total", counted(t.Files, "file"), "+" + strconv.Itoa(t.Added), "-" + strconv.Itoa(t.Removed)}})
-	return rows
+	if f.Untracked {
+		return "", ""
+	}
+	return "+" + strconv.Itoa(f.Added), "-" + strconv.Itoa(f.Removed)
 }
