@@ -16,8 +16,6 @@ import (
 )
 
 // Version is the o-git v2 build version.
-const Version = "0.2.0-next"
-
 const (
 	defaultDiffLines = 20000
 	maxDiffBytes     = 2 << 20 // retained hunk bytes per file; counts remain complete
